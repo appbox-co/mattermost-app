@@ -5,7 +5,7 @@ Usage: ./release-gate repo.cylo.net/mattermost:<version>
 
 Run on the builder after `docker build` and before `docker push`. Exits 0
 only when the local image passes two fresh installs, a restart, and upgrades
-from the 11.3.0 and 12.0.0-2 images on the same data; every stop of the
+from the 11.3.0, 12.0.0-2 and 12.0.0-3 images on the same data; every stop of the
 image shuts Postgres down cleanly within the Appbox grace period, every
 restart also copes with the stale lock file a killed container leaves
 behind, and the registry positively reports that the tag does not exist yet.
@@ -18,6 +18,13 @@ file and the DSN), Postgres refuses the old shared password and listens on
 and no secret appears in the logs, a command line or the image environment.
 An upgraded install keeps its DSN, link salt and pg_hba.conf, and Postgres
 stops listening on the container's network address.
+
+First start: a probe asks the container's own address (the one the Appbox
+proxy connects to) from before the start. It must stay closed until the
+owner's admin account exists; the 12.0.0-3 image is the control. The installed
+callback is sent once, and only then. An install with another admin, a refused
+password or a setup that was killed must not open, and must finish on a later
+start.
 """
 
 import errno
@@ -30,6 +37,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -46,6 +54,14 @@ BASELINES = [
     ("12.0.0-2", "12.0.0", "repo.cylo.net/mattermost@sha256:"
      "08ab78842342ab3c7a7807166c7712cf8ee575e4bf81e74dc11a43771a8c154e"),
 ]
+# The current default. It has the database checks above, but lets the first
+# visitor create the admin account.
+PREVIOUS = ("repo.cylo.net/mattermost@sha256:"
+            "1d66f771940c2cfc0fc763b0333f8f01cd7182d5f6a4e80c9849b0549e5f609d")
+INSTALL_PENDING = Path(".install_pending")  # in the /mm volume
+# curl prints this for each installed callback, because the gate points
+# api.cylo.io at the container itself.
+CALLBACK_ATTEMPT = "Failed to connect to api.cylo.io"
 # Every install made by the older images shares these. A new install must
 # not contain any of them.
 LEGACY_DB_PASSWORD = "mmdefault"
@@ -96,7 +112,23 @@ def docker(*args, check=True):
     return result
 
 
-def start(image, name, data_dir):
+def new_admin(password=None):
+    suffix = secrets.token_hex(6)
+    return {
+        "username": f"Owner.{suffix}",
+        "email": f"owner{suffix}@example.com",
+        # The characters a shell or JSON could change, and a random part that
+        # stays recognisable in a log however it is quoted.
+        "password": password or f"aA1 \"'\\$HOME`#%&{suffix}",
+        "random": suffix if password is None else password,
+    }
+
+
+def start(image, name, data_dir, admin=None):
+    env = []
+    if admin:
+        for key in ("email", "username", "password"):
+            env += ["-e", f"ADMIN_{key.upper()}={admin[key]}"]
     docker(
         "run", "-d", "--name", name, "--init",
         "--memory", MEMORY_LIMIT, "--memory-swap", MEMORY_LIMIT,
@@ -104,8 +136,106 @@ def start(image, name, data_dir):
         "--add-host", "api.cylo.io:127.0.0.1",
         "-v", f"{data_dir / 'mm'}:/mm",
         "-v", f"{data_dir / 'pg'}:/var/lib/postgresql/data",
-        image,
+        *env, image,
     )
+
+
+class SetupProbe(threading.Thread):
+    """Counts what a visitor sees on the container's address.
+
+    "closed": nothing listens. "no accounts": the next sign-up becomes the
+    admin. "ready": there is an account. Any other answer is counted as is.
+    """
+
+    def __init__(self, name):
+        super().__init__(daemon=True)
+        self.name_, self.seen, self.stopping = name, {}, threading.Event()
+        self.start()
+
+    def look(self):
+        try:
+            ip = container_ip(self.name_)
+        except GateFailure:
+            return "closed"
+        try:
+            with urllib.request.urlopen(
+                f"http://{ip}/api/v4/config/client?format=old", timeout=5
+            ) as resp:
+                accounts = json.loads(resp.read()).get("NoAccounts")
+            return {"true": "no accounts", "false": "ready"}.get(
+                accounts, f"NoAccounts={accounts}")
+        except urllib.error.HTTPError as err:
+            return f"HTTP {err.code}"
+        except (OSError, http.client.HTTPException) as err:
+            reason = getattr(err, "reason", err)
+            if isinstance(reason, ConnectionRefusedError):
+                return "closed"
+            # Starting, stopping or too busy to answer.
+            return "no answer"
+
+    def run(self):
+        while not self.stopping.wait(0.1):
+            state = self.look()
+            self.seen[state] = self.seen.get(state, 0) + 1
+
+    def finish(self, *expected):
+        if not self.is_alive():
+            raise GateFailure(f"{self.name_}: the setup probe stopped early")
+        self.stopping.set()
+        self.join()
+        print(f"  {self.name_}: setup probe {self.seen}", flush=True)
+        if set(self.seen) - {"no answer"} != set(expected):
+            raise GateFailure(f"{self.name_}: expected only {expected}")
+
+
+def container_logs(name):
+    logs = docker("logs", name)
+    return logs.stdout + logs.stderr
+
+
+def check_callbacks(name, wanted):
+    sent = container_logs(name).count(CALLBACK_ATTEMPT)
+    if sent != wanted:
+        raise GateFailure(f"{name}: {sent} installed callbacks, expected {wanted}")
+
+
+def wait_failed(name, data_dir):
+    """The container must exit 1, send no callback and stay unfinished."""
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        state = docker(
+            "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", name
+        ).stdout.strip()
+        if state == "false 1":
+            break
+        if state.startswith("false"):
+            raise GateFailure(f"{name}: expected exit 1, got {state}")
+        time.sleep(1)
+    else:
+        raise GateFailure(f"{name}: still running after {START_TIMEOUT}s")
+    check_callbacks(name, 0)
+    if not (data_dir / "mm" / INSTALL_PENDING).exists():
+        raise GateFailure(f"{name}: the install is no longer marked unfinished")
+
+
+def check_owner(name, data_dir, admin):
+    """The owner is the only admin, and nobody else can sign up."""
+    ip = container_ip(name)
+    token = login(ip, admin)
+    status, _, admins = api(ip, "GET", "/users?role=system_admin", token=token)
+    expect(status, 200, "list admins", admins)
+    if [user["email"] for user in admins] != [admin["email"]]:
+        raise GateFailure(f"{name}: the owner is not the only admin")
+    other = new_admin()
+    status, _, _ = api(ip, "POST", "/users", {
+        key: other[key] for key in ("username", "email", "password")})
+    if status != 403:
+        raise GateFailure(f"{name}: a visitor's sign-up returned HTTP {status}")
+    if (data_dir / "mm" / INSTALL_PENDING).exists():
+        raise GateFailure(f"{name}: the install is still marked unfinished")
+    if admin["random"] in container_logs(name):
+        raise GateFailure(f"{name}: the admin password appears in the log")
+    print(f"  {name}: the owner is the only admin", flush=True)
 
 
 def stop_cleanly(name, data_dir):
@@ -225,16 +355,18 @@ def wait_ready(name, version):
     raise GateFailure(f"{name} not ready after {START_TIMEOUT}s: {last}")
 
 
-def seed(ip):
-    """Create the first admin, a team and a post through the public API."""
+def seed(ip, account=None):
+    """Create a team and a post through the public API, and before that the
+    first admin if the image did not create one."""
     suffix = secrets.token_hex(4)
-    account = {
-        "username": f"gate{suffix}",
-        "email": f"gate{suffix}@example.com",
-        "password": secrets.token_urlsafe(18) + "aA1!",
-    }
-    status, _, payload = api(ip, "POST", "/users", account)
-    expect(status, 201, "create first user", payload)
+    if account is None:
+        account = {
+            "username": f"gate{suffix}",
+            "email": f"gate{suffix}@example.com",
+            "password": secrets.token_urlsafe(18) + "aA1!",
+        }
+        status, _, payload = api(ip, "POST", "/users", account)
+        expect(status, 201, "create first user", payload)
     token = login(ip, account)
     status, _, team = api(
         ip, "POST", "/teams",
@@ -504,14 +636,20 @@ def main():
             fresh = fresh_dir(label)
             name = f"mm-gate-{run_id}-{label}"
             names.append(name)
-            start(image, name, fresh)
+            admin = new_admin()
+            start(image, name, fresh, admin)
+            probe = SetupProbe(name)
             wait_ready(name, version)
+            probe.finish("closed", "ready")
+            check_owner(name, fresh, admin)
+            check_callbacks(name, 1)
             found = check_fresh_install(name, fresh)
             installs.append(found)
             if label == "fresh-a":
-                seeded = seed(container_ip(name))
+                seeded = seed(container_ip(name), admin)
                 state = kept_state(fresh)
                 restart(name, fresh, version)
+                check_callbacks(name, 1)
                 verify(container_ip(name), seeded)
                 if kept_state(fresh) != state:
                     raise GateFailure(f"{name}: a restart changed the config")
@@ -519,8 +657,23 @@ def main():
                 check_not_exposed(
                     name, fresh, [found["password"], found["link_salt"]]
                 )
-            stop_cleanly(name, fresh)
-            docker("rm", name)
+                stop_cleanly(name, fresh)
+                docker("rm", name)
+            else:
+                # An unfinished install whose database has another admin.
+                stop_cleanly(name, fresh)
+                docker("rm", name)
+                (fresh / "mm" / INSTALL_PENDING).touch()
+                name = f"mm-gate-{run_id}-other-admin"
+                names.append(name)
+                owner = new_admin()
+                start(image, name, fresh, owner)
+                probe = SetupProbe(name)
+                wait_ready(name, version)
+                probe.finish("closed", "ready")
+                check_owner(name, fresh, owner)
+                check_callbacks(name, 1)
+                docker("rm", "-f", name)
             shutil.rmtree(fresh, ignore_errors=True)
         first, second = installs
         if (first["password"] == second["password"]
@@ -528,6 +681,66 @@ def main():
             raise GateFailure("two fresh installs share a password or salt")
         print("  the two fresh installs have different passwords and salts",
               flush=True)
+
+        print("Setup that fails", flush=True)
+        failing = fresh_dir("failing")
+        for label, admin in (("no-admin", None), ("refused", new_admin("short"))):
+            name = f"mm-gate-{run_id}-{label}"
+            names.append(name)
+            start(image, name, failing, admin)
+            probe = SetupProbe(name)
+            wait_failed(name, failing)
+            probe.finish("closed")
+            docker("rm", name)
+        name = f"mm-gate-{run_id}-killed"
+        names.append(name)
+        admin = new_admin()
+        start(image, name, failing, admin)
+        probe = SetupProbe(name)
+        deadline = time.monotonic() + START_TIMEOUT
+        while "Creating the admin account" not in container_logs(name):
+            if time.monotonic() > deadline:
+                raise GateFailure(f"{name}: setup did not reach the admin account")
+            time.sleep(0.2)
+        time.sleep(2)
+        docker("kill", name)
+        if not (failing / "mm" / INSTALL_PENDING).exists():
+            raise GateFailure(f"{name}: setup finished before it was killed")
+        check_callbacks(name, 0)
+        docker("start", name)
+        wait_ready(name, version)
+        probe.finish("closed", "ready")
+        check_owner(name, failing, admin)
+        check_callbacks(name, 1)
+        docker("rm", "-f", name)
+        shutil.rmtree(failing, ignore_errors=True)
+
+        print("Upgrade from 12.0.0-3", flush=True)
+        docker("pull", "-q", PREVIOUS)
+        previous = fresh_dir("upgrade-12.0.0-3")
+        name = f"mm-gate-{run_id}-from-12.0.0-3"
+        names.append(name)
+        start(PREVIOUS, name, previous)
+        probe = SetupProbe(name)
+        wait_ready(name, version)
+        probe.finish("closed", "no accounts")
+        seeded = seed(container_ip(name))
+        state = kept_state(previous)
+        stop_cleanly(name, previous)
+        docker("rm", name)
+        name = f"mm-gate-{run_id}-upgraded-12.0.0-3"
+        names.append(name)
+        start(image, name, previous)
+        probe = SetupProbe(name)
+        wait_ready(name, version)
+        probe.finish("closed", "ready")
+        verify(container_ip(name), seeded)
+        check_callbacks(name, 1)
+        if kept_state(previous) != state:
+            raise GateFailure(f"{name}: the update changed the config")
+        stop_cleanly(name, previous)
+        docker("rm", name)
+        shutil.rmtree(previous, ignore_errors=True)
 
         for label, baseline_version, baseline_image in BASELINES:
             print(f"Upgrade from {label}", flush=True)

@@ -1,0 +1,139 @@
+app:
+  display_name: "Mattermost"
+  publisher: "Mattermost Inc"
+  description: |
+    Mattermost is an open-source collaboration and messaging platform often used in technical and regulated environments. It supports self-hosted deployment, extensibility, and workflow automation for engineering and operations teams.
+
+    ## Features
+
+    - Team messaging with channels, threads, and direct messages
+    - Self-hosted and enterprise deployment options
+    - Plugin/apps framework and webhook integrations
+    - Playbooks and incident-response style workflow tooling
+    - Granular admin controls and authentication integrations
+
+    ## Ideal For
+
+    - Engineering and DevOps teams needing internal chat control
+    - Organizations with compliance or data-sovereignty constraints
+    - Teams integrating collaboration with incident workflows
+
+    ## Good to Know
+
+    - Edition differences affect feature availability
+    - Your admin account is created during installation, with the email, username and password you enter
+  short_description: "Workplace messaging for web, PCs and phones."
+  devsite: "https://about.mattermost.com"
+  source_repo: "https://github.com/appbox-co/mattermost-app"
+
+image:
+  name: "mattermost"
+  version: "12.0.0-4"
+  tag: "12.0.0-4"
+
+container:
+  memory: 2
+  memory_swap: 2
+  memory_reservation: 1
+  cpus: 0
+  init: true
+
+networking:
+  subdomain: "mattermost"
+  is_web_app: true
+  requires_domain: true
+  ssl: true
+  multiple_domains: false
+  tcp_passthrough: false
+
+behavior:
+  app_slots: 1
+  expect_callback: true
+  callback_requires_auth: false
+  can_update: true
+  allow_downgrade: false
+  ssl_restart: false
+
+install:
+  pre_description: "Enter an email address, username and password for your Mattermost admin account. A new install needs all three."
+  post_description: "Your Mattermost server is ready. Log in with the admin username and password you chose, then create your first team."
+
+ports:
+  tcp:
+    range: null
+    dynamic: 0
+  udp:
+    range: null
+    dynamic: 0
+  combined:
+    range: null
+    dynamic: 0
+
+volumes:
+  - source: "/mm"
+    destination: "/mm"
+    permissions: "rw"
+    uid: 1000
+  - source: "/postgres"
+    destination: "/var/lib/postgresql/data"
+    permissions: "rw"
+    uid: 1000
+
+shared_data: []
+
+env: []
+
+# The ADMIN_ fields are not marked required: Appbox refuses to update an
+# existing install that has no value for a required field, and installs made
+# before 12.0.0-4 have none. docker-entry.sh refuses a new install without them.
+custom_fields:
+  ADMIN_EMAIL:
+    label: "Admin Email"
+    type: email
+    width: 12
+    default_value: null
+    template_type: none
+    validate:
+      - email
+    params: {}
+
+  ADMIN_USERNAME:
+    label: "Admin Username"
+    type: dynamicText
+    width: 6
+    default_value: null
+    template_type: none
+    validate:
+      - { matches: "^(?!(all|channel|here|matterbot|system)$)[a-z][a-z0-9._-]{2,21}$" }
+    params:
+      errorText: "Use 3 to 22 lowercase letters, numbers, dots, dashes or underscores, starting with a letter."
+
+  ADMIN_PASSWORD:
+    label: "Admin Password"
+    type: complexPassword
+    sensitive: true
+    revealable: true
+    width: 6
+    default_value: null
+    template_type: password
+    validate:
+      - complexPassword
+      - { minLength: 8 }
+      - { maxLength: 72 }
+    params:
+      showOnInstalled: true
+
+  URL:
+    label: "URL"
+    type: externalURL
+    width: 12
+    default_value: "https://%DOMAIN.DOMAIN%/"
+    template_type: instance
+    validate: []
+    params: {}
+
+advanced:
+  devices: []
+  ulimits: []
+  sysctls: []
+  chains: []
