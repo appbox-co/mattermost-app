@@ -307,7 +307,7 @@ def container_ip(name):
         "inspect", "-f",
         "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name,
     ).stdout.strip()
-    if not out:
+    if not out[:1].isdigit():  # Docker prints "invalid IP" when it is stopped
         raise GateFailure(f"{name} has no IP address")
     return out
 
