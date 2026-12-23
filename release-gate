@@ -125,8 +125,9 @@ def new_admin(password=None):
     }
 
 
-def start(image, name, data_dir, admin=None):
-    env = []
+def start(image, name, data_dir, admin=None, offline=False):
+    """offline: the Mattermost download fails."""
+    env = ["--add-host", "releases.mattermost.com:127.0.0.1"] if offline else []
     if admin:
         for key in ("email", "username", "password"):
             env += ["-e", f"ADMIN_{key.upper()}={admin[key]}"]
@@ -182,6 +183,10 @@ class SetupProbe(threading.Thread):
     def finish(self, *expected):
         if not self.is_alive():
             raise GateFailure(f"{self.name_}: the setup probe stopped early")
+        # Let the probe see the last state too, not only wait_ready().
+        deadline = time.monotonic() + 30
+        while expected[-1] not in self.seen and time.monotonic() < deadline:
+            time.sleep(0.1)
         self.stopping.set()
         self.join()
         print(f"  {self.name_}: setup probe {self.seen}", flush=True)
@@ -637,7 +642,9 @@ def main():
     run_id = secrets.token_hex(4)
     # Keep test data on disk next to the build context. Files written to a
     # tmpfs /tmp count against the container's memory limit and get the
-    # test container OOM-killed, which never happens on Cylo storage.
+    # test container OOM-killed, which never happens on Cylo storage. Use an
+    # SSD: on the builder's hard disks, Postgres can need more than STOP_GRACE
+    # to write a new database to disk when it stops.
     work = Path(tempfile.mkdtemp(prefix=".mattermost-gate.", dir=Path.cwd()))
     names = []
 
@@ -680,10 +687,11 @@ def main():
             stop_cleanly(name, fresh)
             docker("rm", name)
             if label == "fresh-a":
-                # An update re-creates the container on the same data.
+                # An update re-creates the container on the same data. It must
+                # start even if the download fails.
                 name = f"mm-gate-{run_id}-recreated"
                 names.append(name)
-                start(image, name, fresh, admin)
+                start(image, name, fresh, admin, offline=True)
                 wait_ready(name, version)
                 verify(container_ip(name), seeded)
                 check_callbacks(name, 1)

@@ -141,9 +141,14 @@ done
 if [ ! -f /etc/app_downloaded ]; then
     # Copy over files
     cd /mm || exit 1
-    wget -O mattermost-12.0.0-linux-amd64.tar.gz https://releases.mattermost.com/12.0.0/mattermost-12.0.0-linux-amd64.tar.gz &&
-        tar -zxvf ./mattermost-12.0.0-linux-amd64.tar.gz &&
+    if wget -O mattermost-12.0.0-linux-amd64.tar.gz https://releases.mattermost.com/12.0.0/mattermost-12.0.0-linux-amd64.tar.gz &&
+        tar -zxvf ./mattermost-12.0.0-linux-amd64.tar.gz; then
         touch /etc/app_downloaded
+    elif [ -e "$INSTALL_PENDING" ]; then
+        echo "Could not download Mattermost" >&2
+        stop_postgres
+        exit 1
+    fi
 fi
 
 if [[ ! -f "$MM_CONFIG" ]]; then
