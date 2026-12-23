@@ -76,14 +76,18 @@ rm -f "$PG_DATA/postmaster.pid"
 mkdir -p /mm "$PG_DATA" /var/run/postgresql
 chown -R 1000:1000 /mm /var/lib/postgresql /var/run/postgresql
 
-if [ ! -s "$PG_DATA/PG_VERSION" ]; then
-    touch "$INSTALL_PENDING" || exit 1
-fi
-if [ -e "$INSTALL_PENDING" ]; then
+if [ ! -s "$PG_DATA/PG_VERSION" ] || [ -e "$INSTALL_PENDING" ]; then
+    # Never mark an install that has been in use: its database would be
+    # deleted below once it is back.
+    if [ ! -e "$INSTALL_PENDING" ] && [ -e "$MM_CONFIG" ]; then
+        echo "The database of this install is missing; not creating a new one" >&2
+        exit 1
+    fi
     if [ -z "$ADMIN_EMAIL" ] || [ -z "$ADMIN_USERNAME" ] || [ -z "$ADMIN_PASSWORD" ]; then
         echo "A new install needs ADMIN_EMAIL, ADMIN_USERNAME and ADMIN_PASSWORD" >&2
         exit 1
     fi
+    touch "$INSTALL_PENDING" || exit 1
     # Nobody has used this database yet. Start over, in case an earlier start
     # was cut short while creating it.
     find "$PG_DATA" -mindepth 1 -delete || exit 1
@@ -132,22 +136,21 @@ until gosu 1000:1000 pg_isready -h 127.0.0.1 -p 5432 -U postgres -d "${POSTGRES_
   sleep 5
 done
 
-if [ ! -f /etc/app_configured ]; then
+# Its own flag, so that an install that has to try again does not download
+# Mattermost every time.
+if [ ! -f /etc/app_downloaded ]; then
     # Copy over files
     cd /mm || exit 1
-    if ! wget -O mattermost-12.0.0-linux-amd64.tar.gz https://releases.mattermost.com/12.0.0/mattermost-12.0.0-linux-amd64.tar.gz ||
-        ! tar -zxvf ./mattermost-12.0.0-linux-amd64.tar.gz; then
-        echo "Could not download Mattermost" >&2
+    wget -O mattermost-12.0.0-linux-amd64.tar.gz https://releases.mattermost.com/12.0.0/mattermost-12.0.0-linux-amd64.tar.gz &&
+        tar -zxvf ./mattermost-12.0.0-linux-amd64.tar.gz &&
+        touch /etc/app_downloaded
+fi
+
+if [[ ! -f "$MM_CONFIG" ]]; then
+    if ! write_config; then
+        echo "Could not write $MM_CONFIG" >&2
         stop_postgres
         exit 1
-    fi
-
-    if [[ ! -f "$MM_CONFIG" ]]; then
-        if ! write_config; then
-            echo "Could not write $MM_CONFIG" >&2
-            stop_postgres
-            exit 1
-        fi
     fi
 fi
 

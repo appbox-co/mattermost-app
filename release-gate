@@ -22,9 +22,10 @@ stops listening on the container's network address.
 First start: a probe asks the container's own address (the one the Appbox
 proxy connects to) from before the start. It must stay closed until the
 owner's admin account exists; the 12.0.0-3 image is the control. The installed
-callback is sent once, and only then. An install with another admin, a refused
-password or a setup that was killed must not open, and must finish on a later
-start.
+callback is sent once, and only then. A refused password stops the container,
+and a setup that was killed finishes on a later start. The database of an
+unfinished install is thrown away with every account in it. An install that has
+been in use but whose database is missing stops without creating another.
 """
 
 import errno
@@ -113,14 +114,14 @@ def docker(*args, check=True):
 
 
 def new_admin(password=None):
-    suffix = secrets.token_hex(6)
+    suffix, random = secrets.token_hex(4), secrets.token_hex(12)
     return {
         "username": f"Owner.{suffix}",
         "email": f"owner{suffix}@example.com",
         # The characters a shell or JSON could change, and a random part that
         # stays recognisable in a log however it is quoted.
-        "password": password or f"aA1 \"'\\$HOME`#%&{suffix}",
-        "random": suffix if password is None else password,
+        "password": password or f"aA1 \"'\\$HOME`#%&{random}",
+        "random": password or random,
     }
 
 
@@ -199,8 +200,9 @@ def check_callbacks(name, wanted):
         raise GateFailure(f"{name}: {sent} installed callbacks, expected {wanted}")
 
 
-def wait_failed(name, data_dir):
-    """The container must exit 1, send no callback and stay unfinished."""
+def wait_failed(name, data_dir, pending):
+    """The container must exit 1 and send no callback. pending: whether the
+    install is marked unfinished after that."""
     deadline = time.monotonic() + START_TIMEOUT
     while time.monotonic() < deadline:
         state = docker(
@@ -214,8 +216,24 @@ def wait_failed(name, data_dir):
     else:
         raise GateFailure(f"{name}: still running after {START_TIMEOUT}s")
     check_callbacks(name, 0)
-    if not (data_dir / "mm" / INSTALL_PENDING).exists():
-        raise GateFailure(f"{name}: the install is no longer marked unfinished")
+    if (data_dir / "mm" / INSTALL_PENDING).exists() != pending:
+        raise GateFailure(f"{name}: wrong unfinished marker, expected {pending}")
+
+
+def check_missing_database(image, name, names, data_dir, admin):
+    """An install that has been in use does not start with a new database."""
+    database = data_dir / "pg"
+    database.rename(data_dir / "pg-kept")
+    database.mkdir()
+    names.append(name)
+    start(image, name, data_dir, admin)
+    probe = SetupProbe(name)
+    wait_failed(name, data_dir, pending=False)
+    probe.finish("closed")
+    if any(database.iterdir()):
+        raise GateFailure(f"{name}: a new database was created")
+    docker("rm", name)
+    print(f"  {name}: refused, nothing created", flush=True)
 
 
 def check_owner(name, data_dir, admin):
@@ -636,7 +654,9 @@ def main():
             fresh = fresh_dir(label)
             name = f"mm-gate-{run_id}-{label}"
             names.append(name)
-            admin = new_admin()
+            # The second one has the shortest password that the form accepts.
+            admin = new_admin(
+                None if label == "fresh-a" else "aA1!" + secrets.token_hex(2))
             start(image, name, fresh, admin)
             probe = SetupProbe(name)
             wait_ready(name, version)
@@ -657,23 +677,20 @@ def main():
                 check_not_exposed(
                     name, fresh, [found["password"], found["link_salt"]]
                 )
-                stop_cleanly(name, fresh)
-                docker("rm", name)
-            else:
-                # An unfinished install whose database has another admin.
-                stop_cleanly(name, fresh)
-                docker("rm", name)
-                (fresh / "mm" / INSTALL_PENDING).touch()
-                name = f"mm-gate-{run_id}-other-admin"
+            stop_cleanly(name, fresh)
+            docker("rm", name)
+            if label == "fresh-a":
+                # An update re-creates the container on the same data.
+                name = f"mm-gate-{run_id}-recreated"
                 names.append(name)
-                owner = new_admin()
-                start(image, name, fresh, owner)
-                probe = SetupProbe(name)
+                start(image, name, fresh, admin)
                 wait_ready(name, version)
-                probe.finish("closed", "ready")
-                check_owner(name, fresh, owner)
+                verify(container_ip(name), seeded)
                 check_callbacks(name, 1)
-                docker("rm", "-f", name)
+                stop_cleanly(name, fresh)
+                docker("rm", name)
+                check_missing_database(image, f"mm-gate-{run_id}-no-database",
+                                       names, fresh, admin)
             shutil.rmtree(fresh, ignore_errors=True)
         first, second = installs
         if (first["password"] == second["password"]
@@ -689,7 +706,7 @@ def main():
             names.append(name)
             start(image, name, failing, admin)
             probe = SetupProbe(name)
-            wait_failed(name, failing)
+            wait_failed(name, failing, pending=label == "refused")
             probe.finish("closed")
             docker("rm", name)
         name = f"mm-gate-{run_id}-killed"
@@ -708,6 +725,20 @@ def main():
             raise GateFailure(f"{name}: setup finished before it was killed")
         check_callbacks(name, 0)
         docker("start", name)
+        wait_ready(name, version)
+        probe.finish("closed", "ready")
+        check_owner(name, failing, admin)
+        check_callbacks(name, 1)
+        stop_cleanly(name, failing)
+        docker("rm", name)
+
+        # The database now has an admin. Marked unfinished, it is thrown away.
+        (failing / "mm" / INSTALL_PENDING).touch()
+        name = f"mm-gate-{run_id}-thrown-away"
+        names.append(name)
+        admin = new_admin()
+        start(image, name, failing, admin)
+        probe = SetupProbe(name)
         wait_ready(name, version)
         probe.finish("closed", "ready")
         check_owner(name, failing, admin)
