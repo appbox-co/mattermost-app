@@ -2,7 +2,7 @@
 # See License.txt for license information.
 FROM postgres:16
 
-RUN apt-get update && apt-get install -y ca-certificates wget curl
+RUN apt-get update && apt-get install -y ca-certificates wget curl jq
 
 # docker-entry.sh gives each new database its own password. Databases
 # created by older images keep theirs.

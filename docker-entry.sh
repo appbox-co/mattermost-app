@@ -11,6 +11,9 @@ DB_PASSWORD_FILE=/mm/.db_password
 # Created once ConsoleLevel has been changed from DEBUG to INFO, so that a
 # level the owner picks later is kept.
 CONSOLE_LEVEL_DONE=/mm/.console_level_info
+# Exists from before a new database is created until the owner's admin account
+# is confirmed. Mattermost only listens on 127.0.0.1 while it exists.
+INSTALL_PENDING=/mm/.install_pending
 
 # Writes a new random password file that only the database user can read.
 new_db_password() {
@@ -42,6 +45,29 @@ write_config() {
         mv "$MM_CONFIG.new" "$MM_CONFIG"
 }
 
+start_mattermost() {
+    cd /mm/mattermost || return 1
+    gosu 1000:1000 env "$@" ./bin/mattermost --config=config/config_docker.json &
+    mattermost_pid=$!
+}
+
+# Creates the owner's account and confirms that it can log in and is the only
+# system admin. The password only passes through the environment and pipes.
+create_admin() {
+    local api=http://127.0.0.1/api/v4 roles admins
+    until curl -sf -o /dev/null "$api/system/ping"; do
+        kill -0 "$mattermost_pid" 2>/dev/null || return 1
+        sleep 1
+    done
+    jq -n '{email: env.ADMIN_EMAIL, username: env.ADMIN_USERNAME, password: env.ADMIN_PASSWORD}' |
+        curl -sS --json @- "$api/users" | jq -r '.message // empty'
+    roles=$(jq -n '{login_id: env.ADMIN_USERNAME, password: env.ADMIN_PASSWORD}' |
+        curl -sS --json @- "$api/users/login" | jq -r '.roles // empty')
+    admins=$(psql -U postgres -d "${POSTGRES_DB:-mattermost}" -Atc \
+        "SELECT count(*) FROM users WHERE roles LIKE '%system_admin%'")
+    [[ " $roles " == *" system_admin "* && $admins == 1 ]]
+}
+
 echo "Starting Postgres"
 # Postgres is never running when the container starts, so a postmaster.pid
 # left by a container that was killed is stale. Postgres refuses to start if
@@ -49,6 +75,23 @@ echo "Starting Postgres"
 rm -f "$PG_DATA/postmaster.pid"
 mkdir -p /mm "$PG_DATA" /var/run/postgresql
 chown -R 1000:1000 /mm /var/lib/postgresql /var/run/postgresql
+
+if [ ! -s "$PG_DATA/PG_VERSION" ] || [ -e "$INSTALL_PENDING" ]; then
+    # Never mark an install that has been in use: its database would be
+    # deleted below once it is back.
+    if [ ! -e "$INSTALL_PENDING" ] && [ -e "$MM_CONFIG" ]; then
+        echo "The database of this install is missing; not creating a new one" >&2
+        exit 1
+    fi
+    if [ -z "$ADMIN_EMAIL" ] || [ -z "$ADMIN_USERNAME" ] || [ -z "$ADMIN_PASSWORD" ]; then
+        echo "A new install needs ADMIN_EMAIL, ADMIN_USERNAME and ADMIN_PASSWORD" >&2
+        exit 1
+    fi
+    touch "$INSTALL_PENDING" || exit 1
+    # Nobody has used this database yet. Start over, in case an earlier start
+    # was cut short while creating it.
+    find "$PG_DATA" -mindepth 1 -delete || exit 1
+fi
 
 # Only Mattermost in this container uses Postgres, so it listens on the
 # loopback address only, whatever the database's own configuration says.
@@ -93,22 +136,27 @@ until gosu 1000:1000 pg_isready -h 127.0.0.1 -p 5432 -U postgres -d "${POSTGRES_
   sleep 5
 done
 
-if [ ! -f /etc/app_configured ]; then
+# Its own flag, so that an install that has to try again does not download
+# Mattermost every time.
+if [ ! -f /etc/app_downloaded ]; then
     # Copy over files
     cd /mm || exit 1
-    wget https://releases.mattermost.com/12.0.0/mattermost-12.0.0-linux-amd64.tar.gz .
-    tar -zxvf ./mattermost-12.0.0-linux-amd64.tar.gz
-
-    if [[ ! -f "$MM_CONFIG" ]]; then
-        if ! write_config; then
-            echo "Could not write $MM_CONFIG" >&2
-            stop_postgres
-            exit 1
-        fi
+    if wget -O mattermost-12.0.0-linux-amd64.tar.gz https://releases.mattermost.com/12.0.0/mattermost-12.0.0-linux-amd64.tar.gz &&
+        tar -zxvf ./mattermost-12.0.0-linux-amd64.tar.gz; then
+        touch /etc/app_downloaded
+    elif [ -e "$INSTALL_PENDING" ]; then
+        echo "Could not download Mattermost" >&2
+        stop_postgres
+        exit 1
     fi
+fi
 
-    curl -i -H "Accept: application/json" -H "Content-Type:application/json" -X POST "https://api.cylo.io/v1/apps/installed/$INSTANCE_ID"
-    touch /etc/app_configured
+if [[ ! -f "$MM_CONFIG" ]]; then
+    if ! write_config; then
+        echo "Could not write $MM_CONFIG" >&2
+        stop_postgres
+        exit 1
+    fi
 fi
 
 # Older images set the console log level to DEBUG. Change it to INFO once.
@@ -119,10 +167,28 @@ fi
 
 chown -R 1000:1000 /mm/ /var/lib/postgresql/data
 
+if [ -e "$INSTALL_PENDING" ]; then
+    echo "Creating the admin account"
+    start_mattermost MM_SERVICESETTINGS_LISTENADDRESS=127.0.0.1:80 || exit 1
+    create_admin
+    admin_status=$?
+    kill -TERM "$mattermost_pid" 2>/dev/null
+    wait "$mattermost_pid"
+    mattermost_pid=
+    if [ "$admin_status" -ne 0 ] || ! rm "$INSTALL_PENDING"; then
+        echo "Could not create the admin account" >&2
+        stop_postgres
+        exit 1
+    fi
+fi
+
+if [ ! -f /etc/app_configured ]; then
+    curl -i -H "Accept: application/json" -H "Content-Type:application/json" -X POST "https://api.cylo.io/v1/apps/installed/$INSTANCE_ID"
+    touch /etc/app_configured
+fi
+
 echo "Starting platform"
-cd /mm/mattermost || exit 1
-gosu 1000:1000 ./bin/mattermost --config=config/config_docker.json &
-mattermost_pid=$!
+start_mattermost || exit 1
 wait "$mattermost_pid"
 mattermost_status=$?
 
