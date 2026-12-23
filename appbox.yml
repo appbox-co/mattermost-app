@@ -23,6 +23,8 @@ app:
     - Edition differences affect feature availability
     - Your admin account is created during installation, with the email, username and password you enter
   short_description: "Workplace messaging for web, PCs and phones."
+  categories:
+    - "Communication"
   devsite: "https://about.mattermost.com"
   source_repo: "https://github.com/appbox-co/mattermost-app"
 
